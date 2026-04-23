@@ -1,0 +1,79 @@
+# LLM Guard — Example Configuration
+#
+# Copy to config.yml and adjust for your deployment.
+# See README for a full reference of each field.
+
+# PII Categories
+pii:
+  categories:
+    - entity_type: KZ_IIN
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: KZ_BIN
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: KZ_PHONE
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: KZ_ID_CARD
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: RU_PASSPORT
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: RU_SNILS
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: RU_INN
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: BANK_CARD
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: EMAIL
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: IP_ADDRESS
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: DATE_OF_BIRTH
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: US_SSN
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+    - entity_type: IBAN
+      enabled: true
+      strategy: replace
+      threshold: 0.3
+
+  # Words that should NOT be anonymized (e.g. your own company or product names,
+  # cities you want the model to keep seeing). Add them here to prevent the
+  # assistant from redacting away its own context. Empty by default.
+  whitelist: []
+    # - Acme Corp
+    # - Almaty
+
+  # Words that should ALWAYS be anonymized even if the general recognizer misses.
+  blacklist: []
+
+# LLM Endpoints
+endpoints: []
+
+# Server
+server:
+  host: "0.0.0.0"
+  port: 8000
+  workers: 1
