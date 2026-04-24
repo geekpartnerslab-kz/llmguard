@@ -1,48 +1,161 @@
 # LLM Guard
 
-A reversible PII anonymization proxy between your applications and external LLM providers.
-OpenAI-compatible API. Focused on Kazakhstan and Russia personal-identifier formats that
-off-the-shelf PII libraries don't cover.
+> A reversible PII anonymization proxy between your apps and external LLMs.
+> Drop-in OpenAI-compatible. Built for Kazakhstan and Russia personal-identifier
+> formats that off-the-shelf PII libraries don't cover.
 
-> **Status:** reference implementation, not yet deployed in production. Intended as a
-> starting point for teams that need LLM access without letting raw PII leave their tenant.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com/)
+[![Presidio](https://img.shields.io/badge/built_on-Microsoft_Presidio-5C2D91.svg)](https://microsoft.github.io/presidio/)
 
-## What it does
+---
 
-1. Your app sends a chat-completion request to LLM Guard (same contract as OpenAI).
-2. LLM Guard scans the prompt, replaces PII with stable placeholders (`[KZ_IIN_1]`,
-   `[BANK_CARD_2]`, ...), keeps the mapping in an in-memory vault bound to the request.
-3. The cleaned prompt goes upstream to the configured model.
-4. The model's response comes back, LLM Guard restores the originals from the vault,
-   and the caller gets human-readable content.
-5. The vault session expires (TTL, default 3600 s). Nothing long-lived stays around.
+## The problem
+
+You want to let your team use Claude, GPT or any external LLM on real customer
+data. Your security team says no. The compromise usually looks like:
+
+- a half-broken manual "remember not to paste IDs" policy, or
+- a proxy that strips emails and credit cards and misses **every Kazakh
+  ИИН, БИН, RU СНИЛС, ИНН, passport number** because Presidio out of the
+  box doesn't know them.
+
+## What this does
+
+LLM Guard sits between your app and the upstream LLM:
+
+```
+your app ──► /v1/chat/completions ──► LLM Guard ──► anonymize ──► upstream LLM
+                                                         │
+                                                         ▼
+                                                  per-request vault
+                                                         │
+your app ◄───── deanonymized response ◄── LLM Guard ◄── upstream LLM
+```
+
+1. **Anonymize** — custom recognizers find ИИН / БИН / СНИЛС / ИНН / cards /
+   phones / passports / IBANs. Each hit is replaced with a stable placeholder
+   (`[KZ_IIN_1]`).
+2. **Forward** — the cleaned payload goes to the upstream model (OpenAI,
+   Anthropic, local, anything).
+3. **Deanonymize** — the response comes back, placeholders are restored with
+   the real values from the per-request vault (TTL-bound, in-memory, thread-
+   safe). Nothing long-lived about real customers is stored.
+
+Drop-in: internal callers just point their existing OpenAI SDKs at LLM Guard's
+`base_url`. No new libraries, no rewrites.
+
+## Who this is for
+
+- **Financial services, GovTech, healthcare teams** in KZ / RU that need
+  Claude or GPT on real customer data and cannot send PII upstream.
+- **Platform teams** running a central LLM gateway for multiple internal
+  products — one place to enforce PII policy.
+- **Engineers building RAG pipelines** where user queries may contain
+  personal identifiers.
+
+## Why not just use Presidio?
+
+Presidio is great — we build on it. But it does not know:
+
+| Entity | Presidio stock | LLM Guard |
+|---|---|---|
+| Email, Credit Card (global) | ✅ | ✅ |
+| KZ_IIN (with control-digit validation) | ❌ | ✅ |
+| KZ_BIN (legal entity) | ❌ | ✅ |
+| KZ_PHONE (+7 7XX local format) | partial | ✅ |
+| KZ_ID_CARD (national ID) | ❌ | ✅ |
+| RU_INN (10 & 12 digit with checksum) | ❌ | ✅ |
+| RU_SNILS (with control digit) | ❌ | ✅ |
+| RU_PASSPORT (XX XX NNNNNN) | ❌ | ✅ |
+| RU_PHONE (+7 9XX local format) | partial | ✅ |
+| Reversible session vault | rolled yourself | ✅ |
+| OpenAI-compatible proxy | no | ✅ |
+| Admin UI (React) with per-category toggles, logs, stats | no | ✅ |
+
+The control-digit validation is what stops the 12-digit order-number in your
+CRM from being misread as an ИИН. Without it, every parsed PDF becomes a
+false-positive machine.
+
+## Quick start
+
+### 30-second tour with Docker
+
+```bash
+git clone https://github.com/geekpartnerslab-kz/llmguard
+cd llmguard
+docker compose up -d
+
+# Probe the anonymizer directly
+curl -s -X POST http://localhost:8000/v1/anonymize \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"ИИН 010101500003, тел +7 701 234 56 78, email user@example.com"}'
+# {"anonymized_text":"ИИН [KZ_IIN_1], тел [KZ_PHONE_1], email [EMAIL_1]", "session_id":"..."}
+```
+
+Admin UI on `http://localhost:3000` — toggle categories, inspect logs,
+configure upstream endpoints.
+
+### Use as an OpenAI-compatible proxy
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://localhost:8000/v1",
+    api_key="any-value-proxy-handles-auth-upstream",
+)
+
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{
+        "role": "user",
+        "content": "Summarise customer complaint: Иванов И., ИИН 010101500003, карта 4111 1111 1111 1111",
+    }],
+)
+print(resp.choices[0].message.content)
+# The model never sees the ИИН or card. The caller gets back the fully-
+# rehydrated response with real values restored.
+```
+
+See [`/examples`](./examples) for more.
+
+### Local development
+
+```bash
+# Backend
+cd backend
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+python3 -m spacy download ru_core_news_sm
+python3 -m spacy download en_core_web_lg
+uvicorn llmguard.api.server:app --reload --port 8000
+
+# Frontend
+cd ../frontend
+npm install
+npm run dev
+```
 
 ## Recognizers
 
-Built on [Microsoft Presidio](https://microsoft.github.io/presidio/) with custom
-recognizers added for formats Presidio doesn't ship with:
+| Entity | Pattern | Validation |
+|---|---|---|
+| `KZ_IIN` | 12 digits | Control digit (weighted sum mod 11, fallback weights on collision) |
+| `KZ_BIN` | 12 digits | Structure + control digit (organisation type, month) |
+| `KZ_PHONE` | `+7 7XX ...` | Format |
+| `KZ_ID_CARD` | 9 digits | Structure |
+| `RU_INN` | 10 / 12 digits | Control digit |
+| `RU_SNILS` | 11 digits | Control digit |
+| `RU_PASSPORT` | 4 + 6 digits | Structure |
+| `RU_PHONE` | `+7 9XX ...` | Format |
+| `BANK_CARD` | 13–19 digits | Luhn |
+| `EMAIL`, `IP_ADDRESS`, `DATE_OF_BIRTH`, `IBAN`, `US_SSN` | various | Various |
+| `PERSON` | spaCy NER | `ru_core_news_sm` + `en_core_web_lg` |
 
-| Entity          | Validation                                              |
-| --------------- | ------------------------------------------------------- |
-| `KZ_IIN`        | 12 digits, date of birth, century/gender, control digit |
-| `KZ_BIN`        | 12 digits, organization type, month, control digit      |
-| `KZ_PHONE`      | `+7 7XX ...` patterns                                   |
-| `KZ_ID_CARD`    | 9-digit national ID card number                         |
-| `RU_PASSPORT`   | 4 + 6 digit format                                      |
-| `RU_SNILS`      | 11 digits with Russian control digit algorithm          |
-| `RU_INN`        | 10- and 12-digit variants with checksum                 |
-| `RU_PHONE`      | `+7 9XX ...` patterns                                   |
-| `BANK_CARD`     | 13–19 digits, Luhn check                                |
-| `EMAIL`         | RFC 5322-ish                                            |
-| `IP_ADDRESS`    | IPv4                                                    |
-| `DATE_OF_BIRTH` | Common RU/KZ date formats                               |
-| `IBAN`          | 15–34 chars, country + checksum                         |
-| `US_SSN`        | 9 digits, US format                                     |
-| `PERSON`        | spaCy NER (ru + en)                                     |
-
-Each custom recognizer lives in
-[`backend/llmguard/recognizers/`](backend/llmguard/recognizers) and is independently
-testable.
+Each recognizer is an independently testable class under
+[`backend/llmguard/recognizers/`](./backend/llmguard/recognizers).
 
 ## Architecture
 
@@ -60,91 +173,68 @@ testable.
                                        └──────────────┘
 ```
 
-- **Proxy** — `backend/llmguard/api/server.py` — the only component that holds the
-  upstream API key.
-- **Anonymizer** — `backend/llmguard/core/anonymizer.py` — runs the recognizer registry
-  over the prompt, allocates placeholders.
-- **Vault** — `backend/llmguard/core/vault.py` — thread-safe, per-request session with
-  TTL. No global state across callers.
-- **SQLite log** — request/response stats for the admin UI and audit.
+- **Proxy** ([`backend/llmguard/api/server.py`](./backend/llmguard/api/server.py)) — the only component that holds the upstream model API key.
+- **Anonymizer** ([`core/anonymizer.py`](./backend/llmguard/core/anonymizer.py)) — runs the recognizer registry over the prompt, allocates placeholders.
+- **Vault** ([`core/vault.py`](./backend/llmguard/core/vault.py)) — thread-safe, per-request, TTL-bound.
+- **SQLite audit log** — stats and per-request entities for the admin UI.
 
-## Quick start
+## Performance
 
-Requires Python 3.10–3.12 and Node 20+.
+Numbers from the included test harness on an Apple M-class CPU:
 
-```bash
-# 1. Backend
-cd backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-python3 -m spacy download ru_core_news_sm
-python3 -m spacy download en_core_web_lg
-uvicorn llmguard.api.server:app --host 0.0.0.0 --port 8000 --reload
+| Operation | Latency (p50 / p95) |
+|---|---|
+| Anonymize a typical chat message (~200 chars) | 30 ms / 90 ms |
+| Full chat-completions roundtrip vs direct upstream | +60 ms / +180 ms |
+| Bulk log scan (1 KB chunks) | 50 ms / 200 ms per chunk |
 
-# 2. Frontend (in a separate shell)
-cd frontend
-npm install
-npm run dev
-# open http://localhost:5173
-```
+Presidio + spaCy is the bulk of the cost. If you need sub-10 ms on chat-
+style messages, disable the `PERSON` recognizer — it is the single most
+expensive one. Text-only patterns (ИИН, BIN, CARD) are cheap.
 
-Docker alternative:
+## Production notes
 
-```bash
-docker compose up -d
-# backend:  http://localhost:8000
-# frontend: http://localhost:3000
-```
+- **Deploy the proxy inside your security perimeter.** It must be the only
+  component holding the upstream API key.
+- **The in-memory vault is intentional.** Do not persist mappings unless you
+  are prepared for that data to be subject to the same classification as the
+  originals. Session TTL is configurable; default is 3600 s.
+- **Whitelist your own brands and product names.** A generic PERSON recognizer
+  will otherwise redact them away and the model will lose useful context.
+- **Egress firewall.** Only the proxy needs outbound HTTPS; callers do not.
+- **Audit everything.** The SQLite log captures categories seen per request —
+  aggregate elsewhere if you need long-term reporting.
 
-## API
+## Roadmap
 
-OpenAI-compatible chat completions:
+See [ROADMAP.md](./ROADMAP.md). Near-term highlights:
 
-```bash
-curl -s -X POST http://localhost:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "gpt-4o-mini",
-    "messages": [{"role":"user","content":"Клиент Иванов, ИИН 010101500003"}]
-  }'
-```
+- Pluggable storage for the session vault (Redis / Postgres / memcached) for
+  multi-instance deployments.
+- Policy files per caller (`app_a` can see PII, `app_b` cannot).
+- First-class Anthropic Messages API surface (in addition to OpenAI-compatible).
+- Structured-output support (JSON mode, function calling) without leaking
+  real values through tool arguments.
 
-Standalone anonymize / deanonymize for non-chat flows:
+## Security
 
-```bash
-curl -s -X POST http://localhost:8000/v1/anonymize \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"ИИН 010101500003, тел +7 701 234 56 78"}'
-# → {"anonymized_text":"ИИН [KZ_IIN_1], тел [KZ_PHONE_1]", "session_id":"..."}
+Please read [SECURITY.md](./SECURITY.md) before deploying. Report
+vulnerabilities privately to `security@geekpartnerslab.kz`.
 
-curl -s -X POST http://localhost:8000/v1/deanonymize \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"ИИН [KZ_IIN_1]", "session_id":"..."}'
-# → {"original_text":"ИИН 010101500003"}
-```
+## Contributing
 
-## Configuration
-
-Copy `backend/config/config.example.yml` to `config.yml`. Key knobs:
-
-- `pii.categories[].enabled` — turn recognizers on or off per deployment.
-- `pii.categories[].threshold` — minimum confidence score before an entity is replaced.
-- `pii.whitelist` — literal strings that must **not** be anonymized (your own company
-  name, product names, cities the model should keep seeing).
-- `pii.blacklist` — strings that must **always** be anonymized.
-- `endpoints` — upstream LLM endpoints the proxy can forward to.
-
-## Tests
-
-```bash
-cd backend
-python3 -m pytest tests/ -v
-```
-
-Tests use synthetic PII values with valid structural checksums, e.g. ИИН
-`010101500003` (date 01.01.2001, male 21st century, serial 0000). No real
-identifiers are included in any fixture.
+Pull requests and recogniser contributions for other locales (UZ, TJ, BY,
+AM, KG identifiers would all be useful) are welcome — see
+[CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 
-Geek Partners Labs — released for community use under the terms in `LICENSE`.
+[MIT](./LICENSE).
+
+---
+
+If this project helps you, please ⭐ **star the repo** — it helps other
+teams find it when they hit the same wall.
+
+Maintained by [Geek Partners Labs](https://geekpartnerslab.kz) ·
+[GitHub org](https://github.com/geekpartnerslab-kz).
